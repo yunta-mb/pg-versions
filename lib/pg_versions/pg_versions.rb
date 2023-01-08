@@ -1,5 +1,5 @@
 # Operations on versions:
-# 1. bump - increase or assert version. ensures new version is unique and higher than any previous version, even if table entry existed  before and got removed
+# 1. bump - increase or assert version. ensures new version is unique and higher than any previous version, even if table entry existed before and got removed
 # 2. read - always returns a version, even if table entry is missing
 # 3. remove (clean) - for periodic pruning of old entries
 #
@@ -32,22 +32,28 @@ require 'set'
 module PgVersions
 
 
-	class ConnectionAcquisitionFailedError < StandardError; end
+	class InvalidParameters < StandardError; end
 
 	def self.timestamp_to_integers(input)
 		"to_char(%s, 'YYYYMMDD')::integer || ',' || to_char(%s, 'HH24MISS')::integer || ',' || to_char(%s, 'US')::integer"%[input, input, input]
 	end
 
 
-	def self.with_connection(pg_connection)
-		if pg_connection
-			yield pg_connection
-		elsif defined? ActiveRecord
+	def self.with_connection(pg_connection, reset: false, &block)
+		if pg_connection.kind_of? PG::Connection
+			if reset
+				pg_connection.sync_reset
+				pg_connection.exec("select;")
+			end
+			block.call(pg_connection)
+		elsif pg_connection.respond_to? :call
+			pg_connection.call(reset, &block)
+		elsif pg_connection.nil? and defined? ActiveRecord
 			ActiveRecord::Base.connection_pool.with_connection { |ar_connection|
-				yield ar_connection.instance_variable_get(:@connection)
+				block.call(ar_connection.instance_variable_get(:@connection))
 			}
 		else
-			raise ConnectionAcquisitionFailedError, "Missing connection. Either pass pg connection object or import ActiveRecord."
+			raise InvalidParameters, "Missing connection. Either pass pg connection object or import ActiveRecord."
 		end
 	end	
 
@@ -135,89 +141,193 @@ module PgVersions
 
 
 	class Notification
-		attr_reader :channel, :version
-		def initialize(channel,version)
-			@channel, @version = channel, version
+		attr_reader :changed_versions, :changed, :all_versions, :versions
+		def initialize(changed_versions, all_versions)
+			@changed_versions, @all_versions = changed_versions, all_versions
+			@changed, @versions = changed_versions, all_versions
 		end
 	end
 
 
-	class Connection
-		
-		def initialize(connection=nil)
-			@actor_commands = Queue.new
-			actor_notify_r, @actor_notify_w = IO.pipe
 
-			connection_error_queue = Queue.new
-			@actor = Thread.new {
+	class ConnectionThread
+
+		class Closing < StandardError
+			attr_reader :retpipe
+			def initialize(retpipe)
+				@retpipe = retpipe
+			end
+		end
+
+
+		attr_reader :status
+
+		def initialize(connection)
+			retry_on_exceptions = [ PG::ConnectionBad, PG::UnableToSend ]
+			retry_on_exceptions << ActiveRecord::ConnectionNotEstablished  if defined? ActiveRecord
+
+			@subscribers = Hash.new { |h,k| h[k] = Set.new }
+			@status = :disconnected
+
+			@thread_requests_mutex = Mutex.new
+			@thread_requests = []
+			thread_requests_notify_r, @thread_requests_notify_w = IO.pipe
+
+			@thread = Thread.new {
+				reset_connection = false
+				retry_delay = 0
 				begin
-					PgVersions.with_connection(connection) { |pg_connection|
-						connection_error_queue << false
-						subscribers = Hash.new { |h,k| h[k] = Set.new }
+					PgVersions.with_connection(connection, reset: reset_connection) do |pg_connection|
+						
+						@status = :connected
+						retry_delay = 0
+
+						@subscribers.each_key { |channel|
+							listen(pg_connection, channel)
+						}
+						read(pg_connection, @subscribers.keys).each_pair { |channel, version|
+							#p channel, version
+							@subscribers[channel].each { |subscriber|
+								subscriber.notify({ channel => version })
+							}
+						}
+
 						loop {
+							@thread_requests_mutex.synchronize { 
+								@thread_requests.each { |function, retpipe, params|
+									raise Closing, retpipe  if function == :stop
+									retpipe << send(function, pg_connection, *params)
+								}
+								@thread_requests.clear
+							}
+
+							while notification = pg_connection.notifies
+								channel, payload = notification[:relname], notification[:extra]
+								@subscribers[channel].each { |subscriber|
+									subscriber.notify({ channel => PgVersions.string_to_version(payload) })
+								}
+							end
+
 							#TODO: handle errors
-							reads,_writes,_errors = IO::select([pg_connection.socket_io, actor_notify_r])
+							reads,_writes,_errors = IO::select([pg_connection.socket_io, thread_requests_notify_r])
 							
 							if reads.include?(pg_connection.socket_io)
 								pg_connection.consume_input
 							end
 
-							if reads.include?(actor_notify_r)
-								@actor_commands.shift.call(pg_connection, subscribers)
-								actor_notify_r.read(1)
-							end
-
-							while notification = pg_connection.notifies
-								channel, payload = notification[:relname], notification[:extra]
-								subscribers[channel].each { |subscriber|
-									subscriber.notify(channel, PgVersions.string_to_version(payload))
-								}
+							if reads.include?(thread_requests_notify_r)
+								thread_requests_notify_r.read(1)
 							end
 						}
-					}
-				rescue ConnectionAcquisitionFailedError => e
-					connection_error_queue << e
+					rescue Closing => e
+						e.retpipe << true
+					end
+				rescue *retry_on_exceptions => e
+					reset_connection = true
+					@status = :disconnected
+					$stderr.puts "Pg connection failed. Retrying in #{retry_delay/1000.0}s."
+					sleep retry_delay/1000.0
+					retry_delay = { 0=>100, 100=>1000, 1000=>2000, 2000=>2000 }[retry_delay]
+					retry
+				end
+			} 
+			@thread.abort_on_exception = true
+		end
+
+		private def listen(pg_connection, channel)
+			pg_connection.exec("LISTEN #{PG::Connection.quote_ident(channel)}")
+		end
+
+		private def unlisten(pg_connection, channel)
+			pg_connection.exec("UNLISTEN #{PG::Connection.quote_ident(channel)}")
+		end
+
+		private def subscribe(pg_connection, subscriber, channels)
+			channels.each { |channel|
+				@subscribers[channel] << subscriber
+				listen(pg_connection, channel)  if @subscribers[channel].size == 1
+			}
+			subscriber.notify(PgVersions.read(channels, connection: pg_connection))
+			true
+		end
+		
+		private def unsubscribe(pg_connection, subscriber, channels)
+			channels.each { |channel|
+				@subscribers[channel].delete(subscriber)
+				if @subscribers[channel].size == 0
+					unlisten(pg_connection, channel)
+					@subscribers.delete(channel)
 				end
 			}
-			(connection_error = connection_error_queue.shift) and raise connection_error
+			true
 		end
 
-
-		def actor_call(&block)
-			done = Queue.new
-			@actor_commands << proc { |pg_connection, subscribers|
-				done << block.call(pg_connection, subscribers)
-			} 
-			@actor_notify_w.write('!')
-			done.shift
+		private def read(pg_connection, channels)
+			PgVersions.read(channels, connection: pg_connection)
 		end
 
+		private def bump(pg_connection, channels)
+			PgVersions.bump(channels, connection: pg_connection)
+		end
+
+		def request(function, *params)
+			request_nonblock(function, *params).pop
+		end
+
+		def request_nonblock(function, *params)
+			retpipe = Queue.new
+			@thread_requests_mutex.synchronize {
+				@thread_requests.push [function, retpipe, params]
+			}
+			@thread_requests_notify_w.write('!')
+			retpipe
+		end
+		
+	end
+
+	class Connection
+		
+		def initialize(connection=nil)
+			@connection_thread = ConnectionThread.new(connection)
+		end
+
+		def close()
+			@connection_thread.request(:stop)
+		end
 
 		def bump(*channels)
-			actor_call { |pg_connection, _subscribers|
-				PgVersions.bump(channels, connection: pg_connection)
-			}
+			@connection_thread.request(:bump, channels)
 		end
 
 
 		def read(*channels)
-			actor_call { |pg_connection, _subscribers|
-				PgVersions.read(channels, connection: pg_connection)
-			}
+			@connection_thread.request(:read, channels)
 		end
 
 
 		def subscribe(*channels, known: {})
-			subscription = Subscription.new(self)
+			subscription = Subscription.new(@connection_thread)
 			subscription.subscribe([channels].flatten, known: known)
-			subscription
+			if block_given?
+				Thread.handle_interrupt(Object => :never) {
+					begin
+						Thread.handle_interrupt(Object => :immediate) {
+							yield subscription
+						}
+					ensure
+						subscription.drop
+					end
+				}
+			else
+				subscription
+			end
 		end
 
 
 		class Subscription
 
-			def initialize(connection)
-				@connection = connection
+			def initialize(connection_thread)
+				@connection_thread = connection_thread
 				@notifications = Queue.new
 				@already_known_versions = Hash.new { |h,k| h[k] = [] }
 				@channels = Hash.new(0)
@@ -231,15 +341,7 @@ module PgVersions
 					(@channels[channel] += 1) == 1
 				}
 				if channels.size > 0
-					@connection.actor_call { |pg_connection, subscribers|
-						channels.each { |channel|
-							subscribers[channel] << self
-							pg_connection.exec("LISTEN #{PG::Connection.quote_ident(channel)}")  if subscribers[channel].size == 1
-						}
-						PgVersions.read(channels, connection: pg_connection).each_pair { |channel, version|
-							notify(channel, version)
-						}
-					}
+					@connection_thread.request(:subscribe, self, channels)
 				end
 			end
 			
@@ -252,59 +354,62 @@ module PgVersions
 					@channels.delete(channel)  if @channels[channel] == 0
 					not @channels.has_key?(channel)
 				}
-				@connection.actor_call { |pg_connection, subscribers|
-					channels.each { |channel|
-						subscribers[channel].delete(self)
-						if subscribers[channel].size == 0
-							pg_connection.exec("UNLISTEN #{PG::Connection.quote_ident(channel)}")
-							subscribers.delete(channel)
-						end
-					}
-				}
+				@connection_thread.request(:unsubscribe, self, channels)
 			end
 
 
-			def read(*channels, notify: true)
+			def read(*channels, notify: false)
 				channels = @channels.keys  if channels.size == 0
-				versions = @connection.actor_call { |pg_connection, subscribers|
-					PgVersions.read(channels, connection: pg_connection)
-				}
+				versions = @connection_thread.request(:read, channels)
 				update_already_known_versions(versions)  if not notify
 				versions
 			end
 
 
-			def bump(*channels, notify: true)
+			def bump(*channels, notify: false)
 				channels = @channels.keys  if channels.size == 0
-				versions = @connection.actor_call { |pg_connection, subscribers|
-					PgVersions.bump(channels, connection: pg_connection)
-				}
+				versions = @connection_thread.request(:bump, channels)
 				update_already_known_versions(versions)  if not notify
 				versions
 			end
 
 
+			#TODO: make this resume-able after forced exception
 			def wait(new_already_known_versions = {})
 				update_already_known_versions(new_already_known_versions)
 				loop {
-					channel, version = @notifications.shift
-					return nil  if not channel #termination
-					if (@already_known_versions[channel] <=> version) == -1
-						@already_known_versions[channel] = version
-						return Notification.new(channel, version)
+					versions = @notifications.shift
+					return nil  if not versions #termination
+					changed_versions = versions.to_a.map { |channel, version|
+						if (@already_known_versions[channel] <=> version) == -1
+							@already_known_versions[channel] = version
+							[channel, version]
+						end
+					}.compact.to_h
+					if changed_versions.size > 0
+						return Notification.new(changed_versions, @already_known_versions.dup)
 					end
 				}
 			end
 
 
-			def notify(channel, payload)
-				@notifications << [channel, payload]
+			def each(new_already_known_versions = {})
+				update_already_known_versions(new_already_known_versions)
+				while notification = wait()
+					yield notification
+				end
+			end
+
+
+			def notify(versions)
+				@notifications << versions
 			end
 
 
 			def drop
-				@notifications << [nil, nil]
-				unsubscribe(@channels.keys)
+				@notifications << nil
+				@connection_thread.request_nonblock(:unsubscribe, self, @channels.keys)
+				#TODO: what to do if this object gets used after drop?
 			end
 
 

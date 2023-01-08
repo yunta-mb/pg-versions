@@ -12,6 +12,7 @@ RSpec.describe PgVersions do
 		PgVersions::create_table($connection)
 	end
 
+	
 	it "can bump, and read-back a version" do
 		pg_versions = PgVersions::Connection.new($connection)
 		bumped = pg_versions.bump("xxx", "yyy")
@@ -27,6 +28,7 @@ RSpec.describe PgVersions do
 		expect(read2.size).to eq 1
 		expect(read2["zzz"]).to eq read["zzz"]
 	end
+
 
 	it "allows waiting for version bumps, without pre-known versions" do
 		thread1 = Queue.new
@@ -47,14 +49,13 @@ RSpec.describe PgVersions do
 		}
 		notification = subscription.wait
 		thread1.pop
-		expect(notification.channel).to eq 'xxx'
-		expect(notification.version).to eq bumped['xxx']
+		expect(notification.changed).to eq({'xxx'=>bumped['xxx']})
 		thread2 << :your_turn
 		thread1.pop
 		notification = subscription.wait
-		expect(notification.channel).to eq 'xxx'
-		expect(notification.version).to eq bumped['xxx']
+		expect(notification.changed_versions).to eq({'xxx'=>bumped['xxx']})
 	end
+
 
 	it "allows bumping, and selectively wait or not for notify coming from that bump" do
 		thread1 = Queue.new
@@ -74,13 +75,11 @@ RSpec.describe PgVersions do
 		notification = subscription.wait
 		notified = true
 		thread1.pop
-		expect(notification.channel).to eq 'xxx'
-		expect(notification.version).to eq bumped['xxx']
+		expect(notification.changed).to eq({'xxx'=>bumped['xxx']})
 
 		bumped = subscription.bump(notify: true)
 		notification = subscription.wait
-		expect(notification.channel).to eq 'xxx'
-		expect(notification.version).to eq bumped['xxx']
+		expect(notification.changed_versions).to eq({'xxx'=>bumped['xxx']})
 	end
 
 
@@ -104,8 +103,7 @@ RSpec.describe PgVersions do
 		notification = subscription.wait
 		notified = true
 		thread1.pop
-		expect(notification.channel).to eq 'xxx'
-		expect(notification.version).to eq bumped['xxx']
+		expect(notification.changed).to eq({'xxx'=>bumped['xxx']})
 
 		bumped = subscription.bump(notify: true)
 		read = subscription.read(notify: true)
@@ -113,6 +111,7 @@ RSpec.describe PgVersions do
 		expect(bumped.size).to eq 1
 		expect(bumped).to eq read
 	end
+
 
 	it "allows waiting for version bumps, without pre-known versions" do
 		thread1 = Queue.new
@@ -133,14 +132,13 @@ RSpec.describe PgVersions do
 		}
 		notification = subscription.wait
 		thread1.pop
-		expect(notification.channel).to eq 'xxx'
-		expect(notification.version).to eq bumped['xxx']
+		expect(notification.changed).to eq({'xxx'=>bumped['xxx']})
 		thread2 << :your_turn
 		thread1.pop
 		notification = subscription.wait
-		expect(notification.channel).to eq 'xxx'
-		expect(notification.version).to eq bumped['xxx']
+		expect(notification.changed).to eq({'xxx'=>bumped['xxx']})
 	end
+
 
 	it "allows unsubscribing" do
 		thread1 = Queue.new
@@ -162,9 +160,9 @@ RSpec.describe PgVersions do
 		notification = subscription.wait
 		notified = true
 		thread1.pop
-		expect(notification.channel).to eq 'yyy'
-		expect(notification.version).to eq bumped['yyy']
+		expect(notification.changed).to eq({'yyy'=>bumped['yyy']})
 	end
+
 
 	it "can be dropped" do
 		thread1 = Queue.new
@@ -188,7 +186,7 @@ RSpec.describe PgVersions do
 
 	it "can be used with ActiveRecord" do
 		ActiveRecord::Base.configurations = { default_env: { adapter: 'postgresql', host: '127.0.0.1', username: 'test', password: 'test', database: 'test', port: 5432 } }
-		ActiveRecord::Base.establish_connection		
+		connection = ActiveRecord::Base.establish_connection
 
 		thread1 = Queue.new
 		thread2 = Queue.new
@@ -202,17 +200,67 @@ RSpec.describe PgVersions do
 		}
 		notification = subscription.wait
 		thread1.pop
-		expect(notification.channel).to eq "xxx"
-		expect(notification.version).to eq bumped["xxx"]
+		expect(notification.changed).to eq({'xxx'=>bumped['xxx']})
 
-		Object.send(:remove_const, :ActiveRecord)
+		pg_versions.close
+		connection.disconnect
+		ActiveRecord::Base.remove_connection
 	end
 
-	it "dies verbosely if it can't obtain a db connection" do
-		expect {
-			PgVersions::Connection.new
-		}.to raise_error(PgVersions::ConnectionAcquisitionFailedError)
+	it "prints something to stderr if it can't connect to db" do
+		backup = $stderr
+		r, $stderr = IO.pipe
+	 	PgVersions::Connection.new
+	 	sleep 0.5
+		expect(r.read_nonblock(1000)).to match /failed/
+		$stderr = backup
+	 end
+
+	it "allows creating subscription with droping-after-use block" do
+		pg_versions = PgVersions::Connection.new($connection)
+		pg_versions.subscribe("xxx") { |subscription|
+			expect(subscription).to be_kind_of PgVersions::Connection::Subscription
+			#TODO ensure drop was called
+		}
 	end
 
+
+	it "allows waiting for version bumps with 'each' loop, exiting on drop" do
+		pg_versions = PgVersions::Connection.new($connection)
+		subscription = pg_versions.subscribe("xxx")
+		t1 = Thread.new {
+			received_notifications = 0
+			subscription.each { |notification|
+				received_notifications += 1
+			}
+			received_notifications
+		}
+
+		pg_versions_2 = PgVersions::Connection.new($connection2)
+		pg_versions_2.bump("xxx")
+		sleep 0.1
+		pg_versions_2.bump("xxx")
+		sleep 0.1
+		subscription.drop
+		expect(t1.value).to eq 3
+	end
+
+
+	it "allows creating connectio with a block for creating pg connection" do
+
+		pg_versions = PgVersions::Connection.new(lambda { |reset, &block| 
+			connection = PG.connect(dbname: 'test', user: 'test', password: 'test', host: '127.0.0.1', port: 5432)
+			block.call(connection)		
+		})
+		
+		subscription = pg_versions.subscribe("xxx")
+		subscription.wait
+
+		Thread.new {
+			pg_versions_2 = PgVersions::Connection.new($connection2)
+			pg_versions_2.bump("xxx")
+		}
+		subscription.wait
+	end
 
 end

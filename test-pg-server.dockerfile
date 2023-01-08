@@ -1,4 +1,4 @@
-FROM fedora:35 AS base
+FROM fedora:37 AS base
 RUN dnf -y update
 RUN dnf -y install procps-ng iproute psmisc mc less findutils strace
 
@@ -6,7 +6,7 @@ RUN dnf -y install procps-ng iproute psmisc mc less findutils strace
 FROM base AS postgres
 RUN groupadd -g 1000 postgres && \
     useradd -u 1000 -g 1000 postgres   #postgres doesn't want to be run as root
-RUN dnf -y install https://download.postgresql.org/pub/repos/yum/reporpms/F-35-x86_64/pgdg-fedora-repo-latest.noarch.rpm
+RUN dnf -y install https://download.postgresql.org/pub/repos/yum/reporpms/F-37-x86_64/pgdg-fedora-repo-latest.noarch.rpm
 RUN dnf -y install postgresql14-server postgresql14-contrib glibc-langpack-en
 
 EXPOSE 5432
