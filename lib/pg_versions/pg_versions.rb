@@ -81,6 +81,7 @@ module PgVersions
 	
 	#TODO: ensure this is called only once per transaction, or that all bumps occur in the same order in all transactions, to avoid deadlocks
 	def self.bump(*channels, connection: nil)
+		#TODO: pg_connection.exec returned nil once during testing.
 		PgVersions.with_connection(connection) { |pg_connection|
 			channels = [channels].flatten.sort
 			return {} if channels.size == 0
@@ -107,7 +108,9 @@ module PgVersions
 				FROM
 					to_bump
 					JOIN updated ON to_bump.channel = updated.channel;
-			").map { |row| [channels[Integer(row["i"])], string_to_version(row["version"])] }.to_h
+			") { |result| 
+				result.map { |row| [channels[Integer(row["i"])], string_to_version(row["version"])] }.to_h
+			}
 		}
 	end
 
@@ -130,8 +133,10 @@ module PgVersions
 					JOIN pg_versions ON pg_versions.channel = channels.channel
 				ORDER BY
 					i DESC;
-			").each { |row|
-				versions[channels.delete_at(Integer(row["i"]))] = string_to_version(row["version"])
+			") { |result|
+				result.each { |row|
+					versions[channels.delete_at(Integer(row["i"]))] = string_to_version(row["version"])
+				}
 			}
 			#TODO: bump in the same query instead of calling bump
 			versions.merge!(self.bump(channels, connection: pg_connection))  if channels.size > 0
@@ -186,7 +191,6 @@ module PgVersions
 							listen(pg_connection, channel)
 						}
 						read(pg_connection, @subscribers.keys).each_pair { |channel, version|
-							#p channel, version
 							@subscribers[channel].each { |subscriber|
 								subscriber.notify({ channel => version })
 							}
@@ -305,8 +309,8 @@ module PgVersions
 		end
 
 
-		def subscribe(*channels, known: {})
-			subscription = Subscription.new(@connection_thread)
+		def subscribe(*channels, known: {}, batch_delay: 0.01)
+			subscription = Subscription.new(@connection_thread, batch_delay)
 			subscription.subscribe([channels].flatten, known: known)
 			if block_given?
 				Thread.handle_interrupt(Object => :never) {
@@ -326,8 +330,9 @@ module PgVersions
 
 		class Subscription
 
-			def initialize(connection_thread)
+			def initialize(connection_thread, batch_delay)
 				@connection_thread = connection_thread
+				@batch_delay = batch_delay
 				@notifications = Queue.new
 				@already_known_versions = Hash.new { |h,k| h[k] = [] }
 				@channels = Hash.new(0)
@@ -375,17 +380,23 @@ module PgVersions
 
 
 			#TODO: make this resume-able after forced exception
-			def wait(new_already_known_versions = {})
+			def wait(new_already_known_versions = {}, batch_delay: nil)
+				batch_delay = @batch_delay  if batch_delay.nil?
 				update_already_known_versions(new_already_known_versions)
 				loop {
-					versions = @notifications.shift
-					return nil  if not versions #termination
-					changed_versions = versions.to_a.map { |channel, version|
-						if (@already_known_versions[channel] <=> version) == -1
-							@already_known_versions[channel] = version
-							[channel, version]
-						end
-					}.compact.to_h
+					events = [@notifications.shift]
+					sleep batch_delay  if batch_delay
+					events << @notifications.shift  while not @notifications.empty?
+					changed_versions = {}
+					events.each { |versions|
+						return nil  if not versions #termination
+						versions.each { |channel, version|
+							if (@already_known_versions[channel] <=> version) == -1
+								@already_known_versions[channel] = version
+								changed_versions[channel] = version
+							end
+						}
+					}
 					if changed_versions.size > 0
 						return Notification.new(changed_versions, @already_known_versions.dup)
 					end
@@ -393,9 +404,9 @@ module PgVersions
 			end
 
 
-			def each(new_already_known_versions = {})
+			def each(new_already_known_versions = {}, batch_delay: nil)
 				update_already_known_versions(new_already_known_versions)
-				while notification = wait()
+				while notification = wait(batch_delay: batch_delay)
 					yield notification
 				end
 			end

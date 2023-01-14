@@ -227,7 +227,7 @@ RSpec.describe PgVersions do
 
 	it "allows waiting for version bumps with 'each' loop, exiting on drop" do
 		pg_versions = PgVersions::Connection.new($connection)
-		subscription = pg_versions.subscribe("xxx")
+		subscription = pg_versions.subscribe("xxx", batch_delay: nil)
 		t1 = Thread.new {
 			received_notifications = 0
 			subscription.each { |notification|
@@ -246,7 +246,7 @@ RSpec.describe PgVersions do
 	end
 
 
-	it "allows creating connectio with a block for creating pg connection" do
+	it "allows creating connection with a block for creating pg connection" do
 
 		pg_versions = PgVersions::Connection.new(lambda { |reset, &block| 
 			connection = PG.connect(dbname: 'test', user: 'test', password: 'test', host: '127.0.0.1', port: 5432)
@@ -261,6 +261,40 @@ RSpec.describe PgVersions do
 			pg_versions_2.bump("xxx")
 		}
 		subscription.wait
+	end
+
+
+	it "allows waiting extra time after first event, to collect more events" do
+		thread1 = Queue.new
+		thread2 = Queue.new
+		pg_versions = PgVersions::Connection.new($connection)
+		subscription = pg_versions.subscribe("xxx","yyy", batch_delay: 1.0)
+		event = subscription.wait
+		expect(event).not_to be_nil
+		bumped = {}
+		Thread.new {
+			sleep 0.25
+			pg_versions_2 = PgVersions::Connection.new($connection2)
+			bumped.merge!(pg_versions_2.bump("xxx"))
+			sleep 0.5
+			bumped.merge!(pg_versions_2.bump("yyy"))
+			thread2.pop
+			sleep 0.25
+			bumped.merge!(pg_versions_2.bump("xxx"))
+			thread1 << :go
+			sleep 0.5
+			bumped.merge!(pg_versions_2.bump("yyy"))
+			thread1 << :go
+		}
+		notification = subscription.wait()
+		expect(notification.changed).to eq({'xxx'=>bumped['xxx'], 'yyy'=>bumped['yyy']})
+		thread2 << :go
+		notification = subscription.wait(batch_delay: 0.1)
+		thread1.pop
+		expect(notification.changed).to eq({'xxx'=>bumped['xxx']})
+		notification = subscription.wait(batch_delay: nil)
+		thread1.pop
+		expect(notification.changed_versions).to eq({'yyy'=>bumped['yyy']})
 	end
 
 end
