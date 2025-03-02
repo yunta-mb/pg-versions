@@ -1,6 +1,6 @@
 require 'pg'
 require 'pg_versions'
-
+require 'active_record'
 
 RSpec.describe PgVersions do
 
@@ -14,9 +14,9 @@ RSpec.describe PgVersions do
 
 	it "dies verbosely if it doesn't know how to connect to the database" do
 		Object.send(:remove_const, :ActiveRecord)
+		pg_versions = PgVersions::Connection.new
 		expect {
-			PgVersions::Connection.new
-			sleep 1
+			pg_versions.process
 		}.to raise_error(PgVersions::InvalidParameters)
 	end
 
