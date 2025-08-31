@@ -111,7 +111,7 @@ module PgVersions
 
 
 	def self.bump_sql(*channels)
-		channels = [channels].flatten.sort
+		channels = [channels].flatten
 		return ""  if channels.size == 0
 		encoder = PG::TextEncoder::QuotedLiteral.new(elements_type: PG::TextEncoder::String.new)
 		quoted_channels = channels.map.with_index { |channel, i| "(#{i},#{encoder.encode(channel)})" }.join(", ")
@@ -143,7 +143,7 @@ module PgVersions
 
 	#TODO: ensure this is called only once per transaction, or that all bumps occur in the same order in all transactions, to avoid deadlocks
 	def self.bump(connection, *channels)
-		channels = [channels].flatten.sort
+		channels = [channels].flatten.sort.uniq
 		PgVersions.with_connection(connection, false) { |pg_connection|
 			sql = self.bump_sql(*channels)
 			return {} if sql == ""
@@ -153,13 +153,13 @@ module PgVersions
 		}
 	end
 
-	
+
 	#TODO: bump in the same query instead of calling bump
 	#TODO: do we really need to bump though?
 	#TODO: and then, implement read_sql
 	def self.read(connection, *channels)
 		PgVersions.with_connection(connection, false) { |pg_connection|
-			channels = [channels].flatten.sort
+			channels = [channels].flatten.sort.uniq
 			return {} if channels.size == 0
 			versions = {}
 			quoted_channels = channels.map.with_index { |channel, i| "(#{i},'#{pg_connection.escape_string(channel)}')" }.join(", ")
@@ -196,7 +196,7 @@ module PgVersions
 
 
 	class ConnectionInner
-		
+
 		def initialize()
 			@mutex = Mutex.new
 			@command_notify_w = nil
@@ -222,7 +222,7 @@ module PgVersions
 					end
 				}
 				begin
-					command_notify_r, @command_notify_w = IO.pipe					
+					command_notify_r, @command_notify_w = IO.pipe
 					Thread.handle_interrupt(Object => :immediate) {
 						yield command_notify_r
 					}
@@ -247,7 +247,7 @@ module PgVersions
 			end
 		end
 
-		
+
 		def wake_processor
 			@command_notify_w&.write('!')
 			@command_notify_w&.flush
@@ -358,7 +358,7 @@ module PgVersions
 				when :idle
 					@state = :closed
 					return
-				when :processing 
+				when :processing
 					@state = :closing
 					@closers << result
 					wake_processor
@@ -387,7 +387,7 @@ module PgVersions
 
 			retry_on_exceptions = [ ::PG::ConnectionBad, ::PG::UnableToSend ]
 			retry_delay = 0
-			
+
 			@inner.process do |notification_r|
 				raise if not notification_r
 				PgVersions.with_connection(connection_param, true) do |pg_connection|
@@ -402,10 +402,10 @@ module PgVersions
 
 					loop {
 						channels_to_listen_to = @inner.get_channels
-						(listening_to_channels - channels_to_listen_to).each { |removed_channel| 
+						(listening_to_channels - channels_to_listen_to).each { |removed_channel|
 							pg_connection.exec("UNLISTEN #{::PG::Connection.quote_ident(removed_channel)}")
 						}
-						(channels_to_listen_to - listening_to_channels).each { |added_channel| 
+						(channels_to_listen_to - listening_to_channels).each { |added_channel|
 							pg_connection.exec("LISTEN #{::PG::Connection.quote_ident(added_channel)}")
 						}
 						listening_to_channels = channels_to_listen_to
