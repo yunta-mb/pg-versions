@@ -13,7 +13,7 @@ RSpec.describe PgVersions do
 		PgVersions::create_table($connection)
 	end
 
-	
+
 	it "can bump, and read-back a version" do
 		pg_versions = PgVersions::Connection.new
 		processing_thread = Thread.new { pg_versions.process($connection) }
@@ -322,10 +322,10 @@ RSpec.describe PgVersions do
 	it "allows creating connection with a block for creating pg connection" do
 
 		pg_versions = PgVersions::Connection.new
-		processing_thread = Thread.new { 
-			pg_versions.process { |reset, &block| 
+		processing_thread = Thread.new {
+			pg_versions.process { |reset, &block|
 				connection = PG.connect(dbname: 'test', user: 'test', password: 'test', host: '127.0.0.1', port: 5432)
-				block.call(connection)		
+				block.call(connection)
 			}
 		}
 
@@ -351,8 +351,10 @@ RSpec.describe PgVersions do
 		thread2 = Queue.new
 		pg_versions = PgVersions::Connection.new
 		processing_thread = Thread.new { pg_versions.process($connection) }
+		time1 = Time.new
 		subscription = pg_versions.subscribe("xxx","yyy", batch_delay: 1.0)
 		event = subscription.wait
+		expect(Time.new - time1).to be < 0.5  #first notification should come instantly
 		expect(event).not_to be_nil
 		bumped = {}
 		t1 = Thread.new {
@@ -385,5 +387,6 @@ RSpec.describe PgVersions do
 		processing_thread.join
 		t1.join
 	end
+
 
 end

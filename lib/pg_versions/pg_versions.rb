@@ -38,7 +38,7 @@ module PgVersions
 	class ConnectionClosed < StandardError; end
 
 	def self.timestamp_to_integers(input)
-		"to_char(%s, 'YYYYMMDD')::integer || ',' || to_char(%s, 'HH24MISS')::integer || ',' || to_char(%s, 'US')::integer"%[input, input, input]
+		"to_char(%s AT TIME ZONE 'UTC', 'YYYYMMDD')::integer || ',' || to_char(%s AT TIME ZONE 'UTC', 'HH24MISS')::integer || ',' || to_char(%s AT TIME ZONE 'UTC', 'US')::integer"%[input, input, input]
 	end
 
 
@@ -76,13 +76,15 @@ module PgVersions
 	end
 
 
-	refine ActiveRecord::Base.singleton_class do
-		def bump(*channels)
-			PgVersions::bump(self, *channels)
-		end
+	if defined?(ActiveRecord)
+		refine ActiveRecord::Base.singleton_class do
+			def bump(*channels)
+				PgVersions::bump(self, *channels)
+			end
 
-		def read(*channels)
-			PgVersions::read(self, *channels)
+			def read(*channels)
+				PgVersions::read(self, *channels)
+			end
 		end
 	end
 
@@ -500,6 +502,7 @@ module PgVersions
 				@notifications = Queue.new
 				@already_known_versions = Hash.new { |h,k| h[k] = [] }
 				@channels = Hash.new(0)
+				@first_wait = true
 			end
 
 
@@ -549,7 +552,7 @@ module PgVersions
 				update_already_known_versions(new_already_known_versions)
 				loop {
 					events = [@notifications.shift]
-					sleep batch_delay  if batch_delay
+					sleep batch_delay  if batch_delay and !@first_wait
 					events << @notifications.shift  while not @notifications.empty?
 					changed_versions = {}
 					events.each { |versions|
@@ -562,6 +565,7 @@ module PgVersions
 						}
 					}
 					if changed_versions.size > 0
+						@first_wait = false
 						return Notification.new(changed_versions, @already_known_versions.dup)
 					end
 				}
